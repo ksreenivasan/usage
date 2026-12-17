@@ -452,6 +452,43 @@ def test_save_merges_rate_limit_windows_one_by_one(
     assert rate_limits.get("five_hour") == expected_five
 
 
+@pytest.mark.parametrize(
+    ("cached", "incoming", "kept"),
+    [
+        ((30, 3600), (14, 3600), "cached"),  # An idle session redraws with its old reading.
+        ((30, 3600), (14, 3601), "cached"),  # The same window, with jitter in the reset time.
+        ((30, 3600), (31, 3600), "incoming"),
+        ((95, -60), (2, 604740), "incoming"),  # The window has reset since.
+        ((2, 604740), (95, -60), "cached"),  # An idle session from before the reset.
+        ((80, 7200), (5, 3600), "incoming"),  # Another account after a /login switch.
+    ],
+)
+@pytest.mark.parametrize("window", ["five_hour", "seven_day"])
+def test_save_ignores_outdated_readings_from_idle_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    window: str,
+    cached: tuple[int, int],
+    incoming: tuple[int, int],
+    kept: str,
+) -> None:
+    now = datetime(2026, 12, 16, 18, 0, tzinfo=UTC)
+    status_file = tmp_path / "usage-status.json"
+    monkeypatch.setattr(usage_statusline, "STATUS_FILE", str(status_file))
+    readings = {
+        name: {"used_percentage": used, "resets_at": int(now.timestamp()) + offset}
+        for name, (used, offset) in (("cached", cached), ("incoming", incoming))
+    }
+    for name, reading in readings.items():
+        data = {"session_id": name, "rate_limits": {window: reading}}
+        usage_statusline.save(data, now)
+
+    saved = json.loads(status_file.read_text(encoding="utf-8"))
+    assert saved["rate_limits"] == {window: readings[kept]}
+    assert saved["_rate_limits_session_id"] == kept
+    assert data["rate_limits"] == saved["rate_limits"]  # The redraw shows it too.
+
+
 def test_save_keeps_expired_cached_windows_when_payload_has_no_quota(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

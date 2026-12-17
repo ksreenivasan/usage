@@ -439,16 +439,6 @@ def _read_update_hint(now_ts: float) -> Optional[str]:
     return latest
 
 
-def _rate_limits_complete(rate_limits: Any) -> bool:
-    if not isinstance(rate_limits, dict):
-        return False
-    five = rate_limits.get("five_hour")
-    seven = rate_limits.get("seven_day")
-    if not isinstance(five, dict) or not isinstance(seven, dict):
-        return False
-    return five.get("used_percentage") is not None and seven.get("used_percentage") is not None
-
-
 _RATE_WINDOWS = {"five_hour": 18000, "seven_day": 604800}
 
 
@@ -463,12 +453,29 @@ def _window_recent(window: Any, now_ts: float, window_seconds: int) -> bool:
         return False
 
 
+def _window_outdated(incoming: Any, cached: Any, now_ts: float) -> bool:
+    """Whether the cached reading of a window is newer than the incoming one.
+
+    Every redraw of an idle session sends the reading from its last reply, however old.
+    Usage only grows until the reset, so within one window the higher reading is newer.
+    """
+    try:
+        used, resets_at = float(incoming["used_percentage"]), float(incoming["resets_at"])
+        cached_used, cached_reset = float(cached["used_percentage"]), float(cached["resets_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if abs(resets_at - cached_reset) < 60:
+        return cached_used > used
+    return resets_at <= now_ts < cached_reset
+
+
 def _merge_rate_limits(incoming: Any, cached: Any, now_ts: float) -> Any:
     """Merge quota windows one by one; plans without a 5-hour limit omit five_hour.
 
     A payload with no window at all (a new session before its first reply) keeps
-    the cached block; the reader zeroes expired windows. Otherwise a fresh window
-    wins, and a missing one is kept until one full window after its cached reset.
+    the cached block; the reader zeroes expired windows. Otherwise an incoming window
+    wins unless the cached one is newer (see _window_outdated), and a missing one is
+    kept until one full window after its cached reset.
     Readers show expired windows as zero; older windows disappear so plans without
     a 5-hour limit do not keep that window forever.
     """
@@ -480,9 +487,11 @@ def _merge_rate_limits(incoming: Any, cached: Any, now_ts: float) -> Any:
         return cached
     merged = dict(incoming)
     for key, window_seconds in _RATE_WINDOWS.items():
-        if _window_used(merged.get(key)):
-            continue
         old = cached.get(key)
+        if _window_used(merged.get(key)):
+            if _window_outdated(merged[key], old, now_ts):
+                merged[key] = old
+            continue
         if _window_used(old) and _window_recent(old, now_ts, window_seconds):
             merged[key] = old
         else:
@@ -566,22 +575,22 @@ def save(data: Dict[str, Any], now: datetime) -> None:
     observed_by = data.get("session_id") if fresh else None
     try:
         with _exclusive_lock(lock_fd):
-            if not _rate_limits_complete(incoming):
-                try:
-                    with open(STATUS_FILE, encoding="utf-8") as f:
-                        existing = json.load(f)
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    existing = None
-                if isinstance(existing, dict):
-                    merged = _merge_rate_limits(
-                        data.get("rate_limits"), existing.get("rate_limits"), now.timestamp()
+            try:
+                with open(STATUS_FILE, encoding="utf-8") as f:
+                    existing = json.load(f)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                existing = None
+            if isinstance(existing, dict):
+                merged = _merge_rate_limits(incoming, existing.get("rate_limits"), now.timestamp())
+                if merged is not None:
+                    data["rate_limits"] = merged
+                if not fresh or not any(
+                    _window_used(incoming.get(k)) and merged[k] is incoming[k]
+                    for k in _RATE_WINDOWS
+                ):
+                    observed_by = existing.get(
+                        "_rate_limits_session_id", existing.get("session_id")
                     )
-                    if merged is not None:
-                        data["rate_limits"] = merged
-                    if not fresh:
-                        observed_by = existing.get(
-                            "_rate_limits_session_id", existing.get("session_id")
-                        )
             data["_rate_limits_session_id"] = observed_by
             fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:

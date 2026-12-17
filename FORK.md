@@ -27,6 +27,11 @@ render (`read_mix`: up to 4 MiB, cached under `~/.usage/claude-pane/mix/`).
   account writes its own `usage-status.json`. The script tells which account it is from `HOME` and reads the
   other account's file. That is the only file it reads from outside its `HOME`. With no such file it renders one
   account, unchanged. The other account's numbers are from its last render on this host.
+- An idle session no longer overwrites newer usage. Claude Code passes the reading from a session's last reply on
+  every redraw, so an idle session used to save days-old numbers as current. `save()` now keeps the higher
+  reading within a window, and the current window over an expired one. If Anthropic ever lowers usage
+  mid-window without moving the reset time, the old number stays until the reset; delete
+  `usage-status.json` to clear it.
 - Added tests for these changes in `tests/test_usage_statusline.py`, and a `tests/conftest.py` fixture that keeps
   the real other-account file out of test runs.
 
